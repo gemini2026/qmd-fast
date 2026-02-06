@@ -13,7 +13,7 @@
 
 import { Database } from "bun:sqlite";
 import { Glob } from "bun";
-import { realpathSync, statSync } from "node:fs";
+import { realpathSync, statSync, mkdirSync } from "node:fs";
 import * as sqliteVec from "sqlite-vec";
 import {
   LlamaCpp,
@@ -38,14 +38,18 @@ import {
   type NamedCollection,
 } from "./collections";
 
+type SqlStmt = ReturnType<Database["prepare"]>;
+const insertEmbeddingStmtCache = new WeakMap<Database, { vec: SqlStmt; meta: SqlStmt }>();
+
 // =============================================================================
 // Configuration
 // =============================================================================
 
 const HOME = Bun.env.HOME || "/tmp";
-export const DEFAULT_EMBED_MODEL = "embeddinggemma";
-export const DEFAULT_RERANK_MODEL = "ExpedientFalcon/qwen3-reranker:0.6b-q8_0";
-export const DEFAULT_QUERY_MODEL = "Qwen/Qwen3-1.7B";
+// QMD-Fast defaults (transformers.js pipelines in src/llm-fast.ts)
+export const DEFAULT_EMBED_MODEL = "Xenova/bge-base-en-v1.5";
+export const DEFAULT_RERANK_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2";
+export const DEFAULT_QUERY_MODEL = "dictionary-based";
 export const DEFAULT_GLOB = "**/*.md";
 export const DEFAULT_MULTI_GET_MAX_BYTES = 10 * 1024; // 10KB
 
@@ -254,7 +258,7 @@ export function getDefaultDbPath(indexName: string = "index"): string {
 
   const cacheDir = Bun.env.XDG_CACHE_HOME || resolve(homedir(), ".cache");
   const qmdCacheDir = resolve(cacheDir, "qmd");
-  try { Bun.spawnSync(["mkdir", "-p", qmdCacheDir]); } catch { }
+  try { mkdirSync(qmdCacheDir, { recursive: true }); } catch { }
   return resolve(qmdCacheDir, `${indexName}.sqlite`);
 }
 
@@ -619,8 +623,19 @@ export type Store = {
   toVirtualPath: (absolutePath: string) => string | null;
 
   // Search
-  searchFTS: (query: string, limit?: number, collectionId?: number) => SearchResult[];
-  searchVec: (query: string, model: string, limit?: number, collectionName?: string) => Promise<SearchResult[]>;
+  searchFTS: (
+    query: string,
+    limit?: number,
+    collectionId?: number,
+    options?: SearchFTSOptions
+  ) => SearchResult[];
+  searchVec: (
+    query: string,
+    model: string,
+    limit?: number,
+    collectionName?: string,
+    options?: SearchVecOptions
+  ) => Promise<SearchResult[]>;
 
   // Query expansion & reranking
   expandQuery: (query: string, model?: string) => Promise<string[]>;
@@ -702,8 +717,10 @@ export function createStore(dbPath?: string): Store {
     toVirtualPath: (absolutePath: string) => toVirtualPath(db, absolutePath),
 
     // Search
-    searchFTS: (query: string, limit?: number, collectionId?: number) => searchFTS(db, query, limit, collectionId),
-    searchVec: (query: string, model: string, limit?: number, collectionName?: string) => searchVec(db, query, model, limit, collectionName),
+    searchFTS: (query: string, limit?: number, collectionId?: number, options?: SearchFTSOptions) =>
+      searchFTS(db, query, limit, collectionId, options),
+    searchVec: (query: string, model: string, limit?: number, collectionName?: string, options?: SearchVecOptions) =>
+      searchVec(db, query, model, limit, collectionName, undefined, options),
 
     // Query expansion & reranking
     expandQuery: (query: string, model?: string) => expandQuery(query, model, db),
@@ -829,6 +846,7 @@ export type SearchResult = DocumentResult & {
   score: number;              // Relevance score (0-1)
   source: "fts" | "vec";      // Search source (full-text or vector)
   chunkPos?: number;          // Character position of matching chunk (for vector search)
+  snippet?: string;           // Optional pre-extracted snippet (when body is not loaded)
 };
 
 /**
@@ -869,6 +887,21 @@ export type CollectionInfo = {
   pattern: string;
   documents: number;
   lastUpdated: string;
+};
+
+type SearchFTSOptions = {
+  includeBody?: boolean;
+  includeContext?: boolean;
+  includeSnippet?: boolean;
+  snippetMaxTokens?: number;
+};
+
+type SearchVecOptions = {
+  includeBody?: boolean;
+  includeContext?: boolean;
+  includeSnippet?: boolean;
+  snippetMaxChars?: number;
+  snippetCharsBefore?: number;
 };
 
 export type IndexStatus = {
@@ -1251,8 +1284,129 @@ export async function chunkDocumentByTokens(
 ): Promise<{ text: string; pos: number; tokens: number }[]> {
   const llm = getDefaultLlamaCpp();
 
-  // Tokenize once upfront
-  const allTokens = await llm.tokenize(content);
+  // Prefer tokenizer offsets when available so `pos` is an exact character position.
+  // This improves snippet extraction and reranking chunk selection downstream.
+  const llmAny = llm as unknown as {
+    tokenizeWithOffsets?: (text: string) => Promise<{ ids: number[]; offsets: Array<[number, number] | null> }>;
+    tokenize: (text: string) => Promise<any[]>;
+    detokenize: (tokens: readonly any[]) => Promise<string>;
+  };
+
+  if (typeof llmAny.tokenizeWithOffsets === 'function') {
+    try {
+      const { ids, offsets } = await llmAny.tokenizeWithOffsets(content);
+      const totalTokens = ids.length;
+
+      if (totalTokens <= maxTokens) {
+        return [{ text: content, pos: 0, tokens: totalTokens }];
+      }
+
+      const chunks: { text: string; pos: number; tokens: number }[] = [];
+      let tokenStart = 0;
+
+      const findFirstValidStart = (idx: number): number => {
+        for (let i = idx; i < offsets.length; i++) {
+          const o = offsets[i];
+          if (o && o[1] > o[0]) return o[0];
+        }
+        return 0;
+      };
+
+      const findLastValidEnd = (startIdx: number, endExclusive: number, fallbackStartChar: number): number => {
+        for (let i = endExclusive - 1; i >= startIdx; i--) {
+          const o = offsets[i];
+          if (o && o[1] > o[0]) return o[1];
+        }
+        return fallbackStartChar;
+      };
+
+      const findTokenEndAtOrBeforeChar = (
+        startIdx: number,
+        endExclusive: number,
+        desiredCharEnd: number,
+        chunkStartChar: number
+      ): number | null => {
+        // Return an endExclusive token index.
+        for (let i = endExclusive - 1; i >= startIdx; i--) {
+          const o = offsets[i];
+          if (!o) continue;
+          const endChar = o[1];
+          if (endChar > chunkStartChar && endChar <= desiredCharEnd) {
+            return i + 1;
+          }
+        }
+        return null;
+      };
+
+      while (tokenStart < totalTokens) {
+        let tokenEnd = Math.min(tokenStart + maxTokens, totalTokens);
+
+        const chunkStartChar = findFirstValidStart(tokenStart);
+        let chunkEndChar = findLastValidEnd(tokenStart, tokenEnd, chunkStartChar);
+
+        // If not at end of document, try to end on a nicer boundary (paragraph/sentence/line).
+        if (tokenEnd < totalTokens && chunkEndChar > chunkStartChar) {
+          const window = content.slice(chunkStartChar, chunkEndChar);
+          const searchStart = Math.floor(window.length * 0.7);
+          const searchSlice = window.slice(searchStart);
+
+          let breakOffset = -1;
+          const paragraphBreak = searchSlice.lastIndexOf('\n\n');
+          if (paragraphBreak >= 0) {
+            breakOffset = paragraphBreak + 2;
+          } else {
+            const sentenceEnd = Math.max(
+              searchSlice.lastIndexOf('. '),
+              searchSlice.lastIndexOf('.\n'),
+              searchSlice.lastIndexOf('? '),
+              searchSlice.lastIndexOf('?\n'),
+              searchSlice.lastIndexOf('! '),
+              searchSlice.lastIndexOf('!\n')
+            );
+            if (sentenceEnd >= 0) {
+              breakOffset = sentenceEnd + 2;
+            } else {
+              const lineBreak = searchSlice.lastIndexOf('\n');
+              if (lineBreak >= 0) {
+                breakOffset = lineBreak + 1;
+              }
+            }
+          }
+
+          if (breakOffset >= 0) {
+            const desiredCharEnd = chunkStartChar + searchStart + breakOffset;
+            const adjustedEnd = findTokenEndAtOrBeforeChar(tokenStart, tokenEnd, desiredCharEnd, chunkStartChar);
+            if (adjustedEnd !== null && adjustedEnd > tokenStart) {
+              tokenEnd = adjustedEnd;
+              chunkEndChar = findLastValidEnd(tokenStart, tokenEnd, chunkStartChar);
+            }
+          }
+        }
+
+        const chunkText = chunkEndChar > chunkStartChar
+          ? content.slice(chunkStartChar, chunkEndChar)
+          : '';
+
+        // Ensure progress (avoid infinite loops on pathological tokenizers/offsets).
+        if (chunkText.length === 0) {
+          // Fall back to character chunking for this document.
+          return chunkDocument(content).map(c => ({ text: c.text, pos: c.pos, tokens: 0 }));
+        }
+
+        chunks.push({ text: chunkText, pos: chunkStartChar, tokens: tokenEnd - tokenStart });
+
+        if (tokenEnd >= totalTokens) break;
+        tokenStart = Math.max(tokenEnd - overlapTokens, tokenStart + 1);
+      }
+
+      return chunks;
+    } catch {
+      // Fall through to legacy token-only chunking.
+    }
+  }
+
+  // Legacy path: tokenize + detokenize, approximate char offsets.
+  const allTokens = await llmAny.tokenize(content);
   const totalTokens = allTokens.length;
 
   if (totalTokens <= maxTokens) {
@@ -1260,14 +1414,14 @@ export async function chunkDocumentByTokens(
   }
 
   const chunks: { text: string; pos: number; tokens: number }[] = [];
-  const step = maxTokens - overlapTokens;
+  const step = Math.max(1, maxTokens - overlapTokens);
   const avgCharsPerToken = content.length / totalTokens;
   let tokenPos = 0;
 
   while (tokenPos < totalTokens) {
     const chunkEnd = Math.min(tokenPos + maxTokens, totalTokens);
     const chunkTokens = allTokens.slice(tokenPos, chunkEnd);
-    let chunkText = await llm.detokenize(chunkTokens);
+    let chunkText = await llmAny.detokenize(chunkTokens);
 
     // Find a good break point if not at end of document
     if (chunkEnd < totalTokens) {
@@ -1306,10 +1460,7 @@ export async function chunkDocumentByTokens(
     const charPos = Math.floor(tokenPos * avgCharsPerToken);
     chunks.push({ text: chunkText, pos: charPos, tokens: chunkTokens.length });
 
-    // Move forward
     if (chunkEnd >= totalTokens) break;
-
-    // Advance by step tokens (maxTokens - overlap)
     tokenPos += step;
   }
 
@@ -1843,21 +1994,47 @@ function buildFTS5Query(query: string): string | null {
   return terms.map(t => `"${t}"*`).join(' AND ');
 }
 
-export function searchFTS(db: Database, query: string, limit: number = 20, collectionId?: number): SearchResult[] {
+function bm25ToScore(bm25Score: number): number {
+  // SQLite FTS5 bm25() returns lower-is-better scores (often negative).
+  // Map to a stable 0..1 similarity where higher is better.
+  const absScore = Math.abs(bm25Score);
+  // Typical abs ranges are small for weak matches and larger for strong matches.
+  // This sigmoid keeps values in a usable spread for minScore and UI.
+  return 1 / (1 + Math.exp(-(absScore - 5) / 3));
+}
+
+export function searchFTS(
+  db: Database,
+  query: string,
+  limit: number = 20,
+  collectionId?: number,
+  options: SearchFTSOptions = {}
+): SearchResult[] {
   const ftsQuery = buildFTS5Query(query);
   if (!ftsQuery) return [];
+
+  const includeBody = options.includeBody ?? true;
+  const includeContext = options.includeContext ?? true;
+  const includeSnippet = options.includeSnippet ?? false;
+  const snippetTokens = Math.max(1, Math.min(200, Math.floor(options.snippetMaxTokens ?? 64)));
+
+  // Prefer reading `body` directly from FTS. The FTS table already stores the body
+  // (kept in sync by triggers). This avoids joining the large `content` table for
+  // search output, which improves retrieval performance.
+  const bodySelect = includeBody ? `,
+      documents_fts.body as body` : ``;
+  const snippetSelect = includeSnippet ? `,
+      snippet(documents_fts, 2, '', '', ' ... ', ${snippetTokens}) as snippet` : ``;
 
   let sql = `
     SELECT
       'qmd://' || d.collection || '/' || d.path as filepath,
       d.collection || '/' || d.path as display_path,
-      d.title,
-      content.doc as body,
+      d.title${bodySelect}${snippetSelect},
       d.hash,
       bm25(documents_fts, 10.0, 1.0) as bm25_score
-    FROM documents_fts f
-    JOIN documents d ON d.id = f.rowid
-    JOIN content ON content.hash = d.hash
+    FROM documents_fts
+    JOIN documents d ON d.id = documents_fts.rowid
     WHERE documents_fts MATCH ? AND d.active = 1
   `;
   const params: (string | number)[] = [ftsQuery];
@@ -1874,13 +2051,10 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
   sql += ` ORDER BY bm25_score ASC LIMIT ?`;
   params.push(limit);
 
-  const rows = db.prepare(sql).all(...params) as { filepath: string; display_path: string; title: string; body: string; hash: string; bm25_score: number }[];
+  const rows = db.prepare(sql).all(...params) as { filepath: string; display_path: string; title: string; body?: string; snippet?: string; hash: string; bm25_score: number }[];
   return rows.map(row => {
     const collectionName = row.filepath.split('//')[1]?.split('/')[0] || "";
-    // Convert bm25 (negative, lower is better) into a stable (0..1] score where higher is better.
-    // BM25 scores in SQLite FTS5 are negative (e.g., -10 is strong, -2 is weak).
-    // Avoid per-query normalization so "strong signal" heuristics can work.
-    const score = 1 / (1 + Math.abs(row.bm25_score));
+    const score = bm25ToScore(row.bm25_score);
     return {
       filepath: row.filepath,
       displayPath: row.display_path,
@@ -1889,9 +2063,10 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
       docid: getDocid(row.hash),
       collectionName,
       modifiedAt: "",  // Not available in FTS query
-      bodyLength: row.body.length,
-      body: row.body,
-      context: getContextForFile(db, row.filepath),
+      bodyLength: includeBody ? (row.body || "").length : 0,
+      ...(includeBody && { body: row.body || "" }),
+      ...(includeSnippet && { snippet: row.snippet || "" }),
+      context: includeContext ? getContextForFile(db, row.filepath) : null,
       score,
       source: "fts" as const,
     };
@@ -1902,9 +2077,23 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
 // Vector Search
 // =============================================================================
 
-export async function searchVec(db: Database, query: string, model: string, limit: number = 20, collectionName?: string, session?: ILLMSession): Promise<SearchResult[]> {
+export async function searchVec(
+  db: Database,
+  query: string,
+  model: string,
+  limit: number = 20,
+  collectionName?: string,
+  session?: ILLMSession,
+  options: SearchVecOptions = {}
+): Promise<SearchResult[]> {
   const tableExists = db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
   if (!tableExists) return [];
+
+  const includeBody = options.includeBody ?? true;
+  const includeContext = options.includeContext ?? true;
+  const includeSnippet = options.includeSnippet ?? false;
+  const snippetMaxChars = Math.max(50, Math.min(5000, Math.floor(options.snippetMaxChars ?? 800)));
+  const snippetCharsBefore = Math.max(0, Math.min(snippetMaxChars - 1, Math.floor(options.snippetCharsBefore ?? 200)));
 
   const embedding = await getEmbedding(query, model, true, session);
   if (!embedding) return [];
@@ -1929,6 +2118,21 @@ export async function searchVec(db: Database, query: string, model: string, limi
 
   // Build query for document lookup
   const placeholders = hashSeqs.map(() => '?').join(',');
+  // Like FTS search, prefer reading bodies from the FTS table when available.
+  // This avoids pulling full documents from the content-addressable store during
+  // vector search output.
+  const needsFtsBody = includeBody || includeSnippet;
+  const vecBodySelect = includeBody ? `,
+      fts.body as body` : ``;
+  const vecSnippetSelect = includeSnippet ? `,
+      CASE
+        WHEN fts.body IS NULL THEN ''
+        WHEN cv.pos >= length(fts.body) THEN substr(fts.body, 1, ${snippetMaxChars})
+        ELSE substr(fts.body, max(1, cv.pos - ${snippetCharsBefore} + 1), ${snippetMaxChars})
+      END as snippet` : ``;
+  const vecBodyJoin = needsFtsBody ? `
+    LEFT JOIN documents_fts fts ON fts.rowid = d.id` : ``;
+
   let docSql = `
     SELECT
       cv.hash || '_' || cv.seq as hash_seq,
@@ -1936,11 +2140,9 @@ export async function searchVec(db: Database, query: string, model: string, limi
       cv.pos,
       'qmd://' || d.collection || '/' || d.path as filepath,
       d.collection || '/' || d.path as display_path,
-      d.title,
-      content.doc as body
+      d.title${vecBodySelect}${vecSnippetSelect}
     FROM content_vectors cv
-    JOIN documents d ON d.hash = cv.hash AND d.active = 1
-    JOIN content ON content.hash = d.hash
+    JOIN documents d ON d.hash = cv.hash AND d.active = 1${vecBodyJoin}
     WHERE cv.hash || '_' || cv.seq IN (${placeholders})
   `;
   const params: string[] = [...hashSeqs];
@@ -1952,7 +2154,7 @@ export async function searchVec(db: Database, query: string, model: string, limi
 
   const docRows = db.prepare(docSql).all(...params) as {
     hash_seq: string; hash: string; pos: number; filepath: string;
-    display_path: string; title: string; body: string;
+    display_path: string; title: string; body?: string; snippet?: string;
   }[];
 
   // Combine with distances and dedupe by filepath
@@ -1978,9 +2180,10 @@ export async function searchVec(db: Database, query: string, model: string, limi
         docid: getDocid(row.hash),
         collectionName,
         modifiedAt: "",  // Not available in vec query
-        bodyLength: row.body.length,
-        body: row.body,
-        context: getContextForFile(db, row.filepath),
+        bodyLength: includeBody ? (row.body || "").length : 0,
+        ...(includeBody && { body: row.body || "" }),
+        ...(includeSnippet && { snippet: row.snippet || "" }),
+        context: includeContext ? getContextForFile(db, row.filepath) : null,
         score: 1 - bestDist,  // Cosine similarity = 1 - cosine distance
         source: "vec" as const,
         chunkPos: row.pos,
@@ -2039,11 +2242,20 @@ export function insertEmbedding(
   embeddedAt: string
 ): void {
   const hashSeq = `${hash}_${seq}`;
-  const insertVecStmt = db.prepare(`INSERT OR REPLACE INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)`);
-  const insertContentVectorStmt = db.prepare(`INSERT OR REPLACE INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?, ?, ?, ?, ?)`);
 
-  insertVecStmt.run(hashSeq, embedding);
-  insertContentVectorStmt.run(hash, seq, pos, model, embeddedAt);
+  // insertEmbedding is called once per chunk and can dominate embed throughput.
+  // Preparing statements per call is very expensive in SQLite, so cache them per DB handle.
+  let stmts = insertEmbeddingStmtCache.get(db);
+  if (!stmts) {
+    stmts = {
+      vec: db.prepare(`INSERT OR REPLACE INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)`),
+      meta: db.prepare(`INSERT OR REPLACE INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?, ?, ?, ?, ?)`),
+    };
+    insertEmbeddingStmtCache.set(db, stmts);
+  }
+
+  stmts.vec.run(hashSeq, embedding);
+  stmts.meta.run(hash, seq, pos, model, embeddedAt);
 }
 
 // =============================================================================

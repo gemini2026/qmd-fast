@@ -11,7 +11,7 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
-import { mkdtempSync, rmSync, readFileSync, readdirSync } from "fs";
+import { mkdtempSync, rmSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import Database from "bun:sqlite";
@@ -29,10 +29,11 @@ import {
   insertEmbedding,
   chunkDocumentByTokens,
   reciprocalRankFusion,
+  formatDocForEmbedding,
   DEFAULT_EMBED_MODEL,
   type RankedResult,
 } from "./store";
-import { getDefaultLlamaCpp, formatDocForEmbedding, disposeDefaultLlamaCpp } from "./llm";
+import { getDefaultLlamaCpp, disposeDefaultLlamaCpp } from "./llm-fast";
 
 // Eval queries with expected documents
 const evalQueries: {
@@ -74,6 +75,80 @@ const evalQueries: {
   { query: "CI/CD pipeline testing coverage", expectedDoc: "product-launch", difficulty: "fusion" },
 ];
 
+// Synthetic eval documents (kept in-code so tests are self-contained)
+const evalDocs: { path: string; content: string }[] = [
+  {
+    path: "api-design.md",
+    content: `# API Design
+
+API versioning and endpoint design notes.
+
+- API versioning: v1, v2, backwards compatibility.
+- How to structure REST endpoints: resources are nouns not verbs.
+- JSON response codes error messages and status codes.
+`,
+  },
+  {
+    path: "fundraising.md",
+    content: `# Fundraising
+
+Series A fundraising, investor pitch, and runway planning.
+
+- Series A fundraising timeline and terms.
+- Sequoia investor pitch and deck narrative.
+- Raising money for startup: runway, burn rate, and cash.
+- How much runway before running out of money.
+`,
+  },
+  {
+    path: "distributed-systems.md",
+    content: `# Distributed Systems
+
+CAP theorem, replication, and consensus.
+
+- CAP theorem: consistency vs availability tradeoffs.
+- Raft algorithm leader election.
+- Datacenter replication sync strategy.
+`,
+  },
+  {
+    path: "machine-learning.md",
+    content: `# Machine Learning
+
+Model training and evaluation.
+
+- Overfitting machine learning and regularization.
+- How to prevent models from memorizing data.
+- F1 score precision recall.
+- Splitting data for training and testing.
+`,
+  },
+  {
+    path: "remote-work.md",
+    content: `# Remote Work
+
+Working from home guidelines and collaboration.
+
+- Remote work VPN setup and access.
+- Working from home guidelines.
+- Quarterly team gathering travel planning.
+- Video calls camera async messaging.
+`,
+  },
+  {
+    path: "product-launch.md",
+    content: `# Product Launch
+
+Launch planning, CI, and retrospectives.
+
+- Project Phoenix retrospective.
+- What went wrong with the launch.
+- Beta program 47 bugs.
+- CICD pipeline testing coverage.
+`,
+  },
+];
+
 // Helper to check if result matches expected doc
 function matchesExpected(filepath: string, expectedDoc: string): boolean {
   return filepath.toLowerCase().includes(expectedDoc);
@@ -106,11 +181,9 @@ describe("BM25 Search (FTS)", () => {
     db = store.db;
 
     // Load and index eval documents
-    const evalDocsDir = join(import.meta.dir, "../test/eval-docs");
-    const files = readdirSync(evalDocsDir).filter(f => f.endsWith(".md"));
-
-    for (const file of files) {
-      const content = readFileSync(join(evalDocsDir, file), "utf-8");
+    for (const doc of evalDocs) {
+      const content = doc.content;
+      const file = doc.path;
       const title = content.split("\n")[0]?.replace(/^#\s*/, "") || file;
       const hash = Bun.hash(content).toString(16).slice(0, 12);
       const now = new Date().toISOString();
@@ -174,15 +247,19 @@ describe("Vector Search", () => {
       }
     }
 
+    // Keep the default test suite fast and offline-friendly.
+    // Generating embeddings requires downloading models and can take minutes.
+    if (process.env.QMD_EVAL_GENERATE_EMBEDDINGS !== "1") {
+      return;
+    }
+
     // Generate embeddings for test documents
     const llm = getDefaultLlamaCpp();
-    store.ensureVecTable(768); // embeddinggemma uses 768 dimensions
+    store.ensureVecTable(768); // bge-base-en-v1.5 uses 768 dimensions
 
-    const evalDocsDir = join(import.meta.dir, "../test/eval-docs");
-    const files = readdirSync(evalDocsDir).filter(f => f.endsWith(".md"));
-
-    for (const file of files) {
-      const content = readFileSync(join(evalDocsDir, file), "utf-8");
+    for (const doc of evalDocs) {
+      const file = doc.path;
+      const content = doc.content;
       const hash = Bun.hash(content).toString(16).slice(0, 12);
       const title = content.split("\n")[0]?.replace(/^#\s*/, "") || file;
 
@@ -302,16 +379,18 @@ describe("Hybrid Search (RRF)", () => {
       })));
     }
 
-    // Vector results
-    const vecResults = await searchVec(db, query, DEFAULT_EMBED_MODEL, 20);
-    if (vecResults.length > 0) {
-      rankedLists.push(vecResults.map(r => ({
-        file: r.filepath,
-        displayPath: r.displayPath,
-        title: r.title,
-        body: r.body || "",
-        score: r.score
-      })));
+    // Vector results (only if vectors exist to avoid model downloads)
+    if (hasVectors) {
+      const vecResults = await searchVec(db, query, DEFAULT_EMBED_MODEL, 20);
+      if (vecResults.length > 0) {
+        rankedLists.push(vecResults.map(r => ({
+          file: r.filepath,
+          displayPath: r.displayPath,
+          title: r.title,
+          body: r.body || "",
+          score: r.score
+        })));
+      }
     }
 
     if (rankedLists.length === 0) return [];

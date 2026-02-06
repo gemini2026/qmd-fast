@@ -7,10 +7,23 @@
  * - Query expansion: 0ms (dictionary-based) vs ~3,000ms
  */
 
-import { pipeline, env } from "@xenova/transformers";
+// Lazy-load transformers to keep cold-start fast for BM25-only commands.
+// (Importing @xenova/transformers has non-trivial startup cost.)
+type TransformersModule = typeof import("@xenova/transformers");
+let transformersModPromise: Promise<TransformersModule> | null = null;
 
-// Disable local model check for faster startup
-env.allowLocalModels = false;
+async function getTransformers(): Promise<TransformersModule> {
+  if (!transformersModPromise) {
+    transformersModPromise = import("@xenova/transformers");
+  }
+  const mod = await transformersModPromise;
+  // Disable local model check for faster startup.
+  mod.env.allowLocalModels = false;
+  return mod;
+}
+
+// Keep query-prefix logic in one place so we don't accidentally double-prefix.
+const QUERY_PREFIX = "Represent this sentence for searching relevant passages:";
 
 // =============================================================================
 // Types (matching llm.ts interface)
@@ -71,6 +84,7 @@ export function formatDocForEmbedding(text: string, _title?: string): string {
 
 let embedPipeline: any = null;
 let rerankPipeline: any = null;
+let tokenizer: any = null;
 
 const EMBED_MODEL = "Xenova/bge-base-en-v1.5";
 const RERANK_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2";
@@ -78,6 +92,7 @@ const RERANK_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2";
 async function getEmbedder() {
   if (!embedPipeline) {
     console.error("[qmd-fast] Loading embedding model...");
+    const { pipeline } = await getTransformers();
     embedPipeline = await pipeline("feature-extraction", EMBED_MODEL, {
       quantized: true,
     });
@@ -86,9 +101,33 @@ async function getEmbedder() {
   return embedPipeline;
 }
 
+async function getTokenizer() {
+  if (tokenizer) return tokenizer;
+
+  // Reuse the embedding pipeline's tokenizer so tokenization matches embeddings.
+  // This will load the embedding model on first use, but embed workflows need it anyway.
+  const embedder: any = await getEmbedder();
+  const t = embedder?.tokenizer;
+  if (t) {
+    tokenizer = t;
+    return tokenizer;
+  }
+
+  // Fallback: load tokenizer directly (some pipeline versions may not expose it).
+  const mod: any = await getTransformers();
+  const AutoTokenizer = mod?.AutoTokenizer;
+  if (AutoTokenizer?.from_pretrained) {
+    tokenizer = await AutoTokenizer.from_pretrained(EMBED_MODEL);
+    return tokenizer;
+  }
+
+  throw new Error("[qmd-fast] Tokenizer not available");
+}
+
 async function getReranker() {
   if (!rerankPipeline) {
     console.error("[qmd-fast] Loading reranker model...");
+    const { pipeline } = await getTransformers();
     rerankPipeline = await pipeline("text-classification", RERANK_MODEL);
     console.error("[qmd-fast] Reranker model loaded");
   }
@@ -163,10 +202,21 @@ export class LlamaCppFast {
   private embedModelUri = EMBED_MODEL;
   private rerankModelUri = RERANK_MODEL;
 
+  async tokenizeWithOffsets(text: string): Promise<{ ids: number[]; offsets: Array<[number, number] | null> }> {
+    // transformers.js tokenizers do not currently expose reliable character offsets.
+    // (See tokenizers.js: `// TODO: implement offsets`.)
+    // Keep this method for interface compatibility; callers should fall back.
+    void text;
+    throw new Error("[qmd-fast] Token offset mapping not supported");
+  }
+
   async embed(text: string, options: EmbedOptions = {}): Promise<EmbeddingResult | null> {
     try {
       const embedder = await getEmbedder();
-      const input = options.isQuery ? formatQueryForEmbedding(text) : text;
+      // Callers may already pre-format queries (store.ts does). Avoid double-prefixing.
+      const input = options.isQuery && !text.startsWith(QUERY_PREFIX)
+        ? formatQueryForEmbedding(text)
+        : text;
 
       const output = await embedder(input, {
         pooling: "mean",
@@ -292,13 +342,66 @@ export class LlamaCppFast {
   }
 
   async tokenize(text: string): Promise<number[]> {
-    // Simple tokenization fallback
-    return text.split(/\s+/).map((_, i) => i);
+    const tok: any = await getTokenizer();
+    // Try common tokenizer APIs across transformers.js versions.
+    // We prefer returning raw token IDs without special tokens.
+    let encoded: any;
+    if (typeof tok._call === "function") {
+      // transformers.js uses `_call(text, options)` for full encoding.
+      encoded = await tok._call(text, { add_special_tokens: false, return_tensor: false });
+    } else if (typeof tok.encode === "function") {
+      // transformers.js Tokenizer#encode signature is `encode(text, text_pair = null, options = {})`.
+      // Older/alternative builds may expose `encode(text, options)`.
+      try {
+        encoded = await tok.encode(text, null, { add_special_tokens: false });
+      } catch {
+        encoded = await tok.encode(text, { add_special_tokens: false });
+      }
+    } else if (typeof tok.__call__ === "function") {
+      encoded = await tok.__call__(text, { add_special_tokens: false });
+    } else if (typeof tok.call === "function") {
+      encoded = await tok.call(text, { add_special_tokens: false });
+    } else if (typeof tok === "function") {
+      encoded = await tok(text, { add_special_tokens: false });
+    } else {
+      throw new Error("[qmd-fast] Unsupported tokenizer API");
+    }
+
+    // Normalize a few possible shapes.
+    if (Array.isArray(encoded)) {
+      return encoded.map((x) => Number(x));
+    }
+    const ids = encoded?.input_ids ?? encoded?.ids;
+    if (ids && (Array.isArray(ids) || ArrayBuffer.isView(ids))) {
+      return Array.from(ids as any).map((x) => Number(x));
+    }
+
+    // Some tokenizers return { input_ids: [ ... ] } nested in an array for batch=1.
+    if (Array.isArray(encoded?.input_ids) && encoded.input_ids.length === 1 && (Array.isArray(encoded.input_ids[0]) || ArrayBuffer.isView(encoded.input_ids[0]))) {
+      return Array.from(encoded.input_ids[0] as any).map((x: any) => Number(x));
+    }
+
+    throw new Error("[qmd-fast] Unexpected tokenizer output shape");
+  }
+
+  async detokenize(tokens: readonly number[]): Promise<string> {
+    const tok: any = await getTokenizer();
+    if (typeof tok.decode === "function") {
+      const out = await tok.decode(Array.from(tokens), { skip_special_tokens: true });
+      return typeof out === "string" ? out : String(out);
+    }
+    // Fallback: best-effort (should not happen with transformers tokenizers).
+    return Array.from(tokens).join(" ");
   }
 
   async countTokens(text: string): Promise<number> {
-    // Approximate: ~4 chars per token
-    return Math.ceil(text.length / 4);
+    try {
+      const ids = await this.tokenize(text);
+      return ids.length;
+    } catch {
+      // Fallback: ~4 chars per token
+      return Math.ceil(text.length / 4);
+    }
   }
 
   async dispose(): Promise<void> {

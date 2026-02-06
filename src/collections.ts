@@ -5,7 +5,7 @@
  * Collections define which directories to index and their associated contexts.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from "fs";
 import { join } from "path";
 import { homedir } from "os";
 import YAML from "yaml";
@@ -53,12 +53,50 @@ export interface NamedCollection extends Collection {
 // Current index name (default: "index")
 let currentIndexName: string = "index";
 
+// Cache the parsed YAML config to avoid repeated disk reads + YAML parsing.
+// This is on the hot path for context lookup during search output.
+let cachedConfig: CollectionConfig | null = null;
+let cachedConfigPath: string | null = null;
+let cachedMtimeMs: number | null = null;
+let cachedExists: boolean | null = null;
+
+function invalidateConfigCache(): void {
+  cachedConfig = null;
+  cachedConfigPath = null;
+  cachedMtimeMs = null;
+  cachedExists = null;
+}
+
+function setConfigCache(params: {
+  config: CollectionConfig;
+  path: string;
+  exists: boolean;
+  mtimeMs: number | null;
+}): void {
+  cachedConfig = params.config;
+  cachedConfigPath = params.path;
+  cachedExists = params.exists;
+  cachedMtimeMs = params.mtimeMs;
+}
+
+function getMtimeMs(path: string): number | null {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    // If stat fails for any reason, treat as cache-miss.
+    return null;
+  }
+}
+
 /**
  * Set the current index name for config file lookup
  * Config file will be ~/.config/qmd/{indexName}.yml
  */
 export function setConfigIndexName(name: string): void {
   currentIndexName = name;
+
+  // Index name change implies config path change; invalidate cache.
+  invalidateConfigCache();
 }
 
 function getConfigDir(): string {
@@ -93,20 +131,49 @@ function ensureConfigDir(): void {
  */
 export function loadConfig(): CollectionConfig {
   const configPath = getConfigFilePath();
-  if (!existsSync(configPath)) {
-    return { collections: {} };
+
+  const exists = existsSync(configPath);
+  if (!exists) {
+    // Cache the "empty" config for this path so repeated lookups are cheap.
+    setConfigCache({
+      config: { collections: {} },
+      path: configPath,
+      exists: false,
+      mtimeMs: null,
+    });
+    return cachedConfig!;
+  }
+
+  const mtimeMs = getMtimeMs(configPath);
+
+  if (
+    cachedConfig &&
+    cachedConfigPath === configPath &&
+    cachedExists === true &&
+    cachedMtimeMs !== null &&
+    mtimeMs !== null &&
+    cachedMtimeMs === mtimeMs
+  ) {
+    return cachedConfig;
   }
 
   try {
     const content = readFileSync(configPath, "utf-8");
-    const config = YAML.parse(content) as CollectionConfig;
+    const parsed = YAML.parse(content);
+    const config = (parsed || { collections: {} }) as CollectionConfig;
 
     // Ensure collections object exists
     if (!config.collections) {
       config.collections = {};
     }
 
-    return config;
+    setConfigCache({
+      config,
+      path: configPath,
+      exists: true,
+      mtimeMs,
+    });
+    return cachedConfig!;
   } catch (error) {
     throw new Error(`Failed to parse ${configPath}: ${error}`);
   }
@@ -125,6 +192,14 @@ export function saveConfig(config: CollectionConfig): void {
       lineWidth: 0,  // Don't wrap lines
     });
     writeFileSync(configPath, yaml, "utf-8");
+
+    // Update cache to reflect the saved config.
+    setConfigCache({
+      config,
+      path: configPath,
+      exists: true,
+      mtimeMs: getMtimeMs(configPath),
+    });
   } catch (error) {
     throw new Error(`Failed to write ${configPath}: ${error}`);
   }
