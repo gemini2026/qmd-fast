@@ -1394,92 +1394,103 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
     return;
   }
 
-  let indexed = 0, updated = 0, unchanged = 0, processed = 0;
-  const seenPaths = new Set<string>();
-  const startTime = Date.now();
+  // Batch DB writes to avoid per-statement autocommit overhead.
+  // For large collections this is a major indexing throughput win.
+  db.exec("BEGIN");
+  try {
+    let indexed = 0, updated = 0, unchanged = 0, processed = 0;
+    const seenPaths = new Set<string>();
+    const startTime = Date.now();
 
-  for (const relativeFile of files) {
-    const filepath = getRealPath(resolve(resolvedPwd, relativeFile));
-    const path = handelize(relativeFile); // Normalize path for token-friendliness
-    seenPaths.add(path);
+    for (const relativeFile of files) {
+      const filepath = getRealPath(resolve(resolvedPwd, relativeFile));
+      const path = handelize(relativeFile); // Normalize path for token-friendliness
+      seenPaths.add(path);
 
-    const content = readFileSync(filepath, "utf-8");
+      const content = readFileSync(filepath, "utf-8");
 
-    // Skip empty files - nothing useful to index
-    if (!content.trim()) {
-      processed++;
-      continue;
-    }
+      // Skip empty files - nothing useful to index
+      if (!content.trim()) {
+        processed++;
+        continue;
+      }
 
-    const hash = await hashContent(content);
-    const title = extractTitle(content, relativeFile);
+      const hash = await hashContent(content);
+      const title = extractTitle(content, relativeFile);
 
-    // Check if document exists in this collection with this path
-    const existing = findActiveDocument(db, collectionName, path);
+      // Check if document exists in this collection with this path
+      const existing = findActiveDocument(db, collectionName, path);
 
-    if (existing) {
-      if (existing.hash === hash) {
-        // Hash unchanged, but check if title needs updating
-        if (existing.title !== title) {
-          updateDocumentTitle(db, existing.id, title, now);
-          updated++;
+      if (existing) {
+        if (existing.hash === hash) {
+          // Hash unchanged, but check if title needs updating
+          if (existing.title !== title) {
+            updateDocumentTitle(db, existing.id, title, now);
+            updated++;
+          } else {
+            unchanged++;
+          }
         } else {
-          unchanged++;
+          // Content changed - insert new content hash and update document
+          insertContent(db, hash, content, now);
+          const stat = statSync(filepath);
+          updateDocument(db, existing.id, title, hash,
+            stat ? new Date(stat.mtime).toISOString() : now);
+          updated++;
         }
       } else {
-        // Content changed - insert new content hash and update document
+        // New document - insert content and document
+        indexed++;
         insertContent(db, hash, content, now);
         const stat = statSync(filepath);
-        updateDocument(db, existing.id, title, hash,
+        insertDocument(db, collectionName, path, title, hash,
+          stat ? new Date(stat.birthtime).toISOString() : now,
           stat ? new Date(stat.mtime).toISOString() : now);
-        updated++;
       }
-    } else {
-      // New document - insert content and document
-      indexed++;
-      insertContent(db, hash, content, now);
-      const stat = statSync(filepath);
-      insertDocument(db, collectionName, path, title, hash,
-        stat ? new Date(stat.birthtime).toISOString() : now,
-        stat ? new Date(stat.mtime).toISOString() : now);
+
+      processed++;
+      progress.set((processed / total) * 100);
+      const elapsed = (Date.now() - startTime) / 1000;
+      const rate = processed / elapsed;
+      const remaining = (total - processed) / rate;
+      const eta = processed > 2 ? ` ETA: ${formatETA(remaining)}` : "";
+      process.stderr.write(`\rIndexing: ${processed}/${total}${eta}        `);
     }
 
-    processed++;
-    progress.set((processed / total) * 100);
-    const elapsed = (Date.now() - startTime) / 1000;
-    const rate = processed / elapsed;
-    const remaining = (total - processed) / rate;
-    const eta = processed > 2 ? ` ETA: ${formatETA(remaining)}` : "";
-    process.stderr.write(`\rIndexing: ${processed}/${total}${eta}        `);
-  }
-
-  // Deactivate documents in this collection that no longer exist
-  const allActive = getActiveDocumentPaths(db, collectionName);
-  let removed = 0;
-  for (const path of allActive) {
-    if (!seenPaths.has(path)) {
-      deactivateDocument(db, collectionName, path);
-      removed++;
+    // Deactivate documents in this collection that no longer exist
+    const allActive = getActiveDocumentPaths(db, collectionName);
+    let removed = 0;
+    for (const path of allActive) {
+      if (!seenPaths.has(path)) {
+        deactivateDocument(db, collectionName, path);
+        removed++;
+      }
     }
+
+    // Clean up orphaned content hashes (content not referenced by any document)
+    const orphanedContent = cleanupOrphanedContent(db);
+
+    // Check if vector index needs updating
+    const needsEmbedding = getHashesNeedingEmbedding(db);
+
+    db.exec("COMMIT");
+
+    progress.clear();
+    console.log(`\nIndexed: ${indexed} new, ${updated} updated, ${unchanged} unchanged, ${removed} removed`);
+    if (orphanedContent > 0) {
+      console.log(`Cleaned up ${orphanedContent} orphaned content hash(es)`);
+    }
+
+    if (needsEmbedding > 0 && !suppressEmbedNotice) {
+      console.log(`\nRun 'qmd embed' to update embeddings (${needsEmbedding} unique hashes need vectors)`);
+    }
+
+    closeDb();
+  } catch (err) {
+    try { db.exec("ROLLBACK"); } catch { }
+    closeDb();
+    throw err;
   }
-
-  // Clean up orphaned content hashes (content not referenced by any document)
-  const orphanedContent = cleanupOrphanedContent(db);
-
-  // Check if vector index needs updating
-  const needsEmbedding = getHashesNeedingEmbedding(db);
-
-  progress.clear();
-  console.log(`\nIndexed: ${indexed} new, ${updated} updated, ${unchanged} unchanged, ${removed} removed`);
-  if (orphanedContent > 0) {
-    console.log(`Cleaned up ${orphanedContent} orphaned content hash(es)`);
-  }
-
-  if (needsEmbedding > 0 && !suppressEmbedNotice) {
-    console.log(`\nRun 'qmd embed' to update embeddings (${needsEmbedding} unique hashes need vectors)`);
-  }
-
-  closeDb();
 }
 
 function renderProgressBar(percent: number, width: number = 30): string {
@@ -1559,102 +1570,131 @@ async function vectorIndex(model: string = DEFAULT_EMBED_MODEL, force: boolean =
   // Hide cursor during embedding
   cursor.hide();
 
-  // Wrap all LLM embedding operations in a session for lifecycle management
-  // Use 30 minute timeout for large collections
-  await withLLMSession(async (session) => {
-    // Get embedding dimensions from first chunk
-    progress.indeterminate();
-    const firstChunk = allChunks[0];
-    if (!firstChunk) {
-      throw new Error("No chunks available to embed");
-    }
-    const firstText = formatDocForEmbedding(firstChunk.text, firstChunk.title);
-    const firstResult = await session.embed(firstText);
-    if (!firstResult) {
-      throw new Error("Failed to get embedding dimensions from first chunk");
-    }
-    ensureVecTable(db, firstResult.embedding.length);
+  try {
+    // Wrap all LLM embedding operations in a session for lifecycle management
+    // Use 30 minute timeout for large collections
+    await withLLMSession(async (session) => {
+      // Get embedding dimensions from first chunk
+      progress.indeterminate();
+      const firstChunk = allChunks[0];
+      if (!firstChunk) {
+        throw new Error("No chunks available to embed");
+      }
+      const firstText = formatDocForEmbedding(firstChunk.text, firstChunk.title);
+      const firstResult = await session.embed(firstText);
+      if (!firstResult) {
+        throw new Error("Failed to get embedding dimensions from first chunk");
+      }
+      ensureVecTable(db, firstResult.embedding.length);
 
-    let chunksEmbedded = 0, errors = 0, bytesProcessed = 0;
-    const startTime = Date.now();
+      let chunksEmbedded = 0, errors = 0, bytesProcessed = 0;
+      const startTime = Date.now();
 
-    // Batch embedding for better throughput
-    // Process in batches of 32 to balance memory usage and efficiency
-    const BATCH_SIZE = 32;
+      // Batch embedding for better throughput
+      // Process in batches of 32 to balance memory usage and efficiency
+      const BATCH_SIZE = 32;
 
-    for (let batchStart = 0; batchStart < allChunks.length; batchStart += BATCH_SIZE) {
-      const batchEnd = Math.min(batchStart + BATCH_SIZE, allChunks.length);
-      const batch = allChunks.slice(batchStart, batchEnd);
+      for (let batchStart = 0; batchStart < allChunks.length; batchStart += BATCH_SIZE) {
+        const batchEnd = Math.min(batchStart + BATCH_SIZE, allChunks.length);
+        const batch = allChunks.slice(batchStart, batchEnd);
 
-      // Format texts for embedding
-      const texts = batch.map(chunk => formatDocForEmbedding(chunk.text, chunk.title));
+        // Format texts for embedding
+        const texts = batch.map(chunk => formatDocForEmbedding(chunk.text, chunk.title));
 
-      try {
-        // Batch embed all texts at once
-        const embeddings = await session.embedBatch(texts);
+        try {
+          // Batch embed all texts at once
+          const embeddings = await session.embedBatch(texts);
 
-        // Insert each embedding
-        for (let i = 0; i < batch.length; i++) {
-          const chunk = batch[i]!;
-          const embedding = embeddings[i];
-
-          if (embedding) {
-            insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(embedding.embedding), model, now);
-            chunksEmbedded++;
-          } else {
-            errors++;
-            console.error(`\n${c.yellow}⚠ Error embedding "${chunk.displayName}" chunk ${chunk.seq}${c.reset}`);
-          }
-          bytesProcessed += chunk.bytes;
-        }
-      } catch (err) {
-        // If batch fails, try individual embeddings as fallback
-        for (const chunk of batch) {
+          // Commit DB writes in a single transaction per batch.
+          // This avoids per-row autocommit overhead and is a major throughput win.
+          db.exec("BEGIN");
           try {
-            const text = formatDocForEmbedding(chunk.text, chunk.title);
-            const result = await session.embed(text);
-            if (result) {
-              insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(result.embedding), model, now);
-              chunksEmbedded++;
-            } else {
-              errors++;
+            for (let i = 0; i < batch.length; i++) {
+              const chunk = batch[i]!;
+              const embedding = embeddings[i];
+
+              if (embedding) {
+                insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(embedding.embedding), model, now);
+                chunksEmbedded++;
+              } else {
+                errors++;
+                console.error(`\n${c.yellow}⚠ Error embedding "${chunk.displayName}" chunk ${chunk.seq}${c.reset}`);
+              }
+              bytesProcessed += chunk.bytes;
             }
-          } catch (innerErr) {
-            errors++;
-            console.error(`\n${c.yellow}⚠ Error embedding "${chunk.displayName}" chunk ${chunk.seq}: ${innerErr}${c.reset}`);
+            db.exec("COMMIT");
+          } catch (dbErr) {
+            try { db.exec("ROLLBACK"); } catch { }
+            throw dbErr;
           }
-          bytesProcessed += chunk.bytes;
+        } catch (err) {
+          // If batch fails, try individual embeddings as fallback.
+          // Keep DB transaction scoped to the insert phase (not the slow embed phase).
+          const fallbackEmbeddings: (Awaited<ReturnType<typeof session.embed>> | null)[] = [];
+          for (const chunk of batch) {
+            try {
+              const text = formatDocForEmbedding(chunk.text, chunk.title);
+              const result = await session.embed(text);
+              fallbackEmbeddings.push(result);
+            } catch (innerErr) {
+              fallbackEmbeddings.push(null);
+              console.error(`\n${c.yellow}⚠ Error embedding "${chunk.displayName}" chunk ${chunk.seq}: ${innerErr}${c.reset}`);
+            }
+          }
+
+          db.exec("BEGIN");
+          try {
+            for (let i = 0; i < batch.length; i++) {
+              const chunk = batch[i]!;
+              const result = fallbackEmbeddings[i];
+              if (result) {
+                insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(result.embedding), model, now);
+                chunksEmbedded++;
+              } else {
+                errors++;
+              }
+              bytesProcessed += chunk.bytes;
+            }
+            db.exec("COMMIT");
+          } catch (dbErr) {
+            try { db.exec("ROLLBACK"); } catch { }
+            throw dbErr;
+          }
         }
+
+        const percent = (bytesProcessed / totalBytes) * 100;
+        progress.set(percent);
+
+        const elapsed = (Date.now() - startTime) / 1000;
+        const bytesPerSec = bytesProcessed / elapsed;
+        const remainingBytes = totalBytes - bytesProcessed;
+        const etaSec = remainingBytes / bytesPerSec;
+
+        const bar = renderProgressBar(percent);
+        const percentStr = percent.toFixed(0).padStart(3);
+        const throughput = `${formatBytes(bytesPerSec)}/s`;
+        const eta = elapsed > 2 ? formatETA(etaSec) : "...";
+        const errStr = errors > 0 ? ` ${c.yellow}${errors} err${c.reset}` : "";
+
+        process.stderr.write(`\r${c.cyan}${bar}${c.reset} ${c.bold}${percentStr}%${c.reset} ${c.dim}${chunksEmbedded}/${totalChunks}${c.reset}${errStr} ${c.dim}${throughput} ETA ${eta}${c.reset}   `);
       }
 
-      const percent = (bytesProcessed / totalBytes) * 100;
-      progress.set(percent);
+      progress.clear();
+      cursor.show();
+      const totalTimeSec = (Date.now() - startTime) / 1000;
+      const avgThroughput = formatBytes(totalBytes / totalTimeSec);
 
-      const elapsed = (Date.now() - startTime) / 1000;
-      const bytesPerSec = bytesProcessed / elapsed;
-      const remainingBytes = totalBytes - bytesProcessed;
-      const etaSec = remainingBytes / bytesPerSec;
-
-      const bar = renderProgressBar(percent);
-      const percentStr = percent.toFixed(0).padStart(3);
-      const throughput = `${formatBytes(bytesPerSec)}/s`;
-      const eta = elapsed > 2 ? formatETA(etaSec) : "...";
-      const errStr = errors > 0 ? ` ${c.yellow}${errors} err${c.reset}` : "";
-
-      process.stderr.write(`\r${c.cyan}${bar}${c.reset} ${c.bold}${percentStr}%${c.reset} ${c.dim}${chunksEmbedded}/${totalChunks}${c.reset}${errStr} ${c.dim}${throughput} ETA ${eta}${c.reset}   `);
-    }
-
-    progress.clear();
+      console.log(`\r${c.green}${renderProgressBar(100)}${c.reset} ${c.bold}100%${c.reset}                                    `);
+      console.log(`\n${c.green}✓ Done!${c.reset} Embedded ${c.bold}${chunksEmbedded}${c.reset} chunks from ${c.bold}${totalDocs}${c.reset} documents in ${c.bold}${formatETA(totalTimeSec)}${c.reset} ${c.dim}(${avgThroughput}/s)${c.reset}`);
+      if (errors > 0) {
+        console.log(`${c.yellow}⚠ ${errors} chunks failed${c.reset}`);
+      }
+    }, { maxDuration: 30 * 60 * 1000, name: 'embed-command' });
+  } finally {
+    // Best-effort restore terminal state.
+    try { progress.clear(); } catch { }
     cursor.show();
-    const totalTimeSec = (Date.now() - startTime) / 1000;
-    const avgThroughput = formatBytes(totalBytes / totalTimeSec);
-
-    console.log(`\r${c.green}${renderProgressBar(100)}${c.reset} ${c.bold}100%${c.reset}                                    `);
-    console.log(`\n${c.green}✓ Done!${c.reset} Embedded ${c.bold}${chunksEmbedded}${c.reset} chunks from ${c.bold}${totalDocs}${c.reset} documents in ${c.bold}${formatETA(totalTimeSec)}${c.reset} ${c.dim}(${avgThroughput}/s)${c.reset}`);
-    if (errors > 0) {
-      console.log(`${c.yellow}⚠ ${errors} chunks failed${c.reset}`);
-    }
-  }, { maxDuration: 30 * 60 * 1000, name: 'embed-command' });
+  }
 
   closeDb();
 }
@@ -1761,6 +1801,12 @@ type OutputOptions = {
   context?: string;      // Optional context for query expansion
 };
 
+function getSearchRetrievalFlags(opts: OutputOptions): { includeBody: boolean; includeSnippet: boolean } {
+  const includeBody = opts.format !== "files" && (opts.full || opts.lineNumbers);
+  const includeSnippet = opts.format !== "files" && !includeBody;
+  return { includeBody, includeSnippet };
+}
+
 // Highlight query terms in text (skip short words < 3 chars)
 function highlightTerms(text: string, query: string): string {
   if (!useColor) return text;
@@ -1797,7 +1843,20 @@ function addLineNumbers(text: string, startLine: number = 1): string {
   return lines.map((line, i) => `${startLine + i}: ${line}`).join('\n');
 }
 
-function outputResults(results: { file: string; displayPath: string; title: string; body: string; score: number; context?: string | null; chunkPos?: number; hash?: string; docid?: string }[], query: string, opts: OutputOptions): void {
+type OutputRow = {
+  file: string;
+  displayPath: string;
+  title: string;
+  body: string;
+  snippet?: string;
+  score: number;
+  context?: string | null;
+  chunkPos?: number;
+  hash?: string;
+  docid?: string;
+};
+
+function outputResults(results: OutputRow[], query: string, opts: OutputOptions): void {
   const filtered = results.filter(r => r.score >= opts.minScore).slice(0, opts.limit);
 
   if (filtered.length === 0) {
@@ -1808,12 +1867,31 @@ function outputResults(results: { file: string; displayPath: string; title: stri
   // Helper to create qmd:// URI from displayPath
   const toQmdPath = (displayPath: string) => `qmd://${displayPath}`;
 
+  const getRowSnippet = (row: OutputRow, maxLen: number): { line?: number; snippet: string } => {
+    if (!opts.full && row.snippet && row.snippet.trim().length > 0) {
+      let snippet = row.snippet;
+      if (snippet.length > maxLen) snippet = snippet.substring(0, maxLen - 3) + "...";
+      return { snippet };
+    }
+    if (!row.body) return { snippet: "" };
+    const { line, snippet } = extractSnippet(row.body, query, maxLen, row.chunkPos);
+    return { line, snippet };
+  };
+
+  const stripDiffHeader = (snippet: string): string => {
+    const firstLine = snippet.split("\n")[0] || "";
+    if (firstLine.startsWith("@@ -")) {
+      return snippet.split("\n").slice(1).join("\n");
+    }
+    return snippet;
+  };
+
   if (opts.format === "json") {
     // JSON output for LLM consumption
     const output = filtered.map(row => {
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : undefined);
       let body = opts.full ? row.body : undefined;
-      let snippet = !opts.full ? extractSnippet(row.body, query, 300, row.chunkPos).snippet : undefined;
+      let snippet = !opts.full ? getRowSnippet(row, 300).snippet : undefined;
       if (opts.lineNumbers) {
         if (body) body = addLineNumbers(body);
         if (snippet) snippet = addLineNumbers(snippet);
@@ -1840,15 +1918,16 @@ function outputResults(results: { file: string; displayPath: string; title: stri
     for (let i = 0; i < filtered.length; i++) {
       const row = filtered[i];
       if (!row) continue;
-      const { line, snippet } = extractSnippet(row.body, query, 500, row.chunkPos);
+      const { line, snippet } = getRowSnippet(row, 500);
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : undefined);
 
       // Line 1: filepath with docid
       const path = toQmdPath(row.displayPath);
-      // Only show :line if we actually found a term match in the snippet body (exclude header line).
-      const snippetBody = snippet.split("\n").slice(1).join("\n").toLowerCase();
+      // Only show :line if we actually found a term match in the snippet body.
+      // If the snippet has a diff-style header, exclude it from term matching.
+      const snippetBody = stripDiffHeader(snippet).toLowerCase();
       const hasMatch = query.toLowerCase().split(/\s+/).some(t => t.length > 0 && snippetBody.includes(t));
-      const lineInfo = hasMatch ? `:${line}` : "";
+      const lineInfo = (line !== undefined && hasMatch) ? `:${line}` : "";
       const docidStr = docid ? ` ${c.dim}#${docid}${c.reset}` : "";
       console.log(`${c.cyan}${path}${c.dim}${lineInfo}${c.reset}${docidStr}`);
 
@@ -1868,7 +1947,10 @@ function outputResults(results: { file: string; displayPath: string; title: stri
       console.log();
 
       // Snippet with highlighting (diff-style header included)
-      let displaySnippet = opts.lineNumbers ? addLineNumbers(snippet, line) : snippet;
+      let displaySnippet = snippet;
+      if (opts.lineNumbers) {
+        displaySnippet = addLineNumbers(snippet, line ?? 1);
+      }
       const highlighted = highlightTerms(displaySnippet, query);
       console.log(highlighted);
 
@@ -1881,7 +1963,7 @@ function outputResults(results: { file: string; displayPath: string; title: stri
       if (!row) continue;
       const heading = row.title || row.displayPath;
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : undefined);
-      let content = opts.full ? row.body : extractSnippet(row.body, query, 500, row.chunkPos).snippet;
+      let content = opts.full ? row.body : getRowSnippet(row, 500).snippet;
       if (opts.lineNumbers) {
         content = addLineNumbers(content);
       }
@@ -1894,7 +1976,7 @@ function outputResults(results: { file: string; displayPath: string; title: stri
       const titleAttr = row.title ? ` title="${row.title.replace(/"/g, '&quot;')}"` : "";
       const contextAttr = row.context ? ` context="${row.context.replace(/"/g, '&quot;')}"` : "";
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : "");
-      let content = opts.full ? row.body : extractSnippet(row.body, query, 500, row.chunkPos).snippet;
+      let content = opts.full ? row.body : getRowSnippet(row, 500).snippet;
       if (opts.lineNumbers) {
         content = addLineNumbers(content);
       }
@@ -1904,10 +1986,11 @@ function outputResults(results: { file: string; displayPath: string; title: stri
     // CSV format
     console.log("docid,score,file,title,context,line,snippet");
     for (const row of filtered) {
-      const { line, snippet } = extractSnippet(row.body, query, 500, row.chunkPos);
-      let content = opts.full ? row.body : snippet;
+      const snippetInfo = opts.full ? extractSnippet(row.body, query, 500, row.chunkPos) : getRowSnippet(row, 500);
+      const line = snippetInfo.line ?? 0;
+      let content = opts.full ? row.body : snippetInfo.snippet;
       if (opts.lineNumbers) {
-        content = addLineNumbers(content, line);
+        content = addLineNumbers(content, line || 1);
       }
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : "");
       const snippetText = content || "";
@@ -1933,8 +2016,13 @@ function search(query: string, opts: OutputOptions): void {
 
   // Use large limit for --all, otherwise fetch more than needed and let outputResults filter
   const fetchLimit = opts.all ? 100000 : Math.max(50, opts.limit * 2);
-  // searchFTS accepts collection name as number parameter for legacy reasons (will be fixed in store.ts)
-  const results = searchFTS(db, query, fetchLimit, collectionName as any);
+  const { includeBody, includeSnippet } = getSearchRetrievalFlags(opts);
+  // searchFTS accepts collection name as number parameter for legacy reasons
+  const results = searchFTS(db, query, fetchLimit, collectionName as any, {
+    includeBody,
+    includeSnippet,
+    includeContext: false,
+  });
 
   // Add context to results
   const resultsWithContext = results.map(r => ({
@@ -1942,6 +2030,7 @@ function search(query: string, opts: OutputOptions): void {
     displayPath: r.displayPath,
     title: r.title,
     body: r.body || "",
+    snippet: r.snippet,
     score: r.score,
     context: getContextForFile(db, r.filepath),
     hash: r.hash,
@@ -2001,18 +2090,33 @@ async function vectorSearch(query: string, opts: OutputOptions, model: string = 
 
     // Collect results from all query variations
     const perQueryLimit = opts.all ? 500 : 20;
-    const allResults = new Map<string, { file: string; displayPath: string; title: string; body: string; score: number; hash: string }>();
+    // Same strategy as BM25: use snippets by default, load full bodies only when requested.
+    const { includeBody, includeSnippet } = getSearchRetrievalFlags(opts);
+    const allResults = new Map<string, { file: string; displayPath: string; title: string; body: string; snippet?: string; chunkPos?: number; score: number; hash: string }>();
 
     // IMPORTANT: Run vector searches sequentially, not with Promise.all.
     // node-llama-cpp's embedding context hangs when multiple concurrent embed() calls
     // are made. This is a known limitation of the LlamaEmbeddingContext.
     // See: https://github.com/tobi/qmd/pull/23
     for (const q of vectorQueries) {
-      const vecResults = await searchVec(db, q, model, perQueryLimit, collectionName as any, session);
+      const vecResults = await searchVec(db, q, model, perQueryLimit, collectionName as any, session, {
+        includeBody,
+        includeSnippet,
+        includeContext: false,
+      });
       for (const r of vecResults) {
         const existing = allResults.get(r.filepath);
         if (!existing || r.score > existing.score) {
-          allResults.set(r.filepath, { file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score, hash: r.hash });
+          allResults.set(r.filepath, {
+            file: r.filepath,
+            displayPath: r.displayPath,
+            title: r.title,
+            body: r.body || "",
+            snippet: r.snippet,
+            chunkPos: r.chunkPos,
+            score: r.score,
+            hash: r.hash,
+          });
         }
       }
     }
@@ -2099,7 +2203,7 @@ async function querySearch(query: string, opts: OutputOptions, embedModel: strin
   checkIndexHealth(db);
 
   // Run initial BM25 search (will be reused for retrieval)
-  const initialFts = searchFTS(db, query, 20, collectionName as any);
+  const initialFts = searchFTS(db, query, 20, collectionName as any, { includeBody: false, includeContext: false });
   let hasVectors = !!db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
 
   // Check if initial results have strong signals (skip expansion if so)
@@ -2139,49 +2243,69 @@ async function querySearch(query: string, opts: OutputOptions, embedModel: strin
 
     process.stderr.write(`${c.dim}Searching ${ftsQueries.length} lexical + ${vectorQueries.length} vector queries...${c.reset}\n`);
 
-    // Collect ranked result lists for RRF fusion
-    const rankedLists: RankedResult[][] = [];
-
-    // Map to store hash by filepath for final results
+    // Collect ranked result lists for RRF fusion (deterministic ordering).
+    // Also avoid loading full document bodies during retrieval; we only fetch bodies
+    // for the final rerank candidates.
     const hashMap = new Map<string, string>();
+    const vecHintMap = new Map<string, { score: number; pos: number }>();
 
-    // Run all searches concurrently (FTS + Vector)
-    const searchPromises: Promise<void>[] = [];
+    const runFts = (q: string): RankedResult[] => {
+      const ftsResults = searchFTS(db, q, 20, (collectionName || "") as any, {
+        includeBody: false,
+        includeContext: false,
+      });
+      for (const r of ftsResults) {
+        hashMap.set(r.filepath, r.hash);
+      }
+      // RRF uses rank positions; body isn't needed here.
+      return ftsResults.map(r => ({ file: r.filepath, displayPath: r.displayPath, title: r.title, body: "", score: r.score }));
+    };
 
-    // FTS searches
-    for (const q of ftsQueries) {
-      if (!q) continue;
-      searchPromises.push((async () => {
-        const ftsResults = searchFTS(db, q, 20, (collectionName || "") as any);
-        if (ftsResults.length > 0) {
-          for (const r of ftsResults) {
-            // Mutex for hashMap is not strictly needed as it's just adding values
-            hashMap.set(r.filepath, r.hash);
+    const runVec = async (q: string): Promise<RankedResult[]> => {
+      const vecResults = await searchVec(db, q, embedModel, 20, (collectionName || "") as any, session, {
+        includeBody: false,
+        includeContext: false,
+      });
+      for (const r of vecResults) {
+        hashMap.set(r.filepath, r.hash);
+        if (typeof r.chunkPos === "number") {
+          const existing = vecHintMap.get(r.filepath);
+          if (!existing || r.score > existing.score) {
+            vecHintMap.set(r.filepath, { score: r.score, pos: r.chunkPos });
           }
-          rankedLists.push(ftsResults.map(r => ({ file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score })));
         }
-      })());
+      }
+      return vecResults.map(r => ({ file: r.filepath, displayPath: r.displayPath, title: r.title, body: "", score: r.score }));
+    };
+
+    const listPromises: Promise<RankedResult[]>[] = [];
+
+    // Original query lists first (so weights are stable and meaningful).
+    listPromises.push(Promise.resolve().then(() => runFts(ftsQueries[0] || query)));
+    if (hasVectors) {
+      listPromises.push(runVec(vectorQueries[0] || query));
     }
 
-    // Vector searches (session ensures contexts stay alive)
+    // Expanded queries
+    for (const q of ftsQueries.slice(1)) {
+      if (!q) continue;
+      listPromises.push(Promise.resolve().then(() => runFts(q)));
+    }
     if (hasVectors) {
-      for (const q of vectorQueries) {
+      for (const q of vectorQueries.slice(1)) {
         if (!q) continue;
-        searchPromises.push((async () => {
-          const vecResults = await searchVec(db, q, embedModel, 20, (collectionName || "") as any, session);
-          if (vecResults.length > 0) {
-            for (const r of vecResults) hashMap.set(r.filepath, r.hash);
-            rankedLists.push(vecResults.map(r => ({ file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score })));
-          }
-        })());
+        listPromises.push(runVec(q));
       }
     }
 
-    await Promise.all(searchPromises);
+    const rankedLists = await Promise.all(listPromises);
 
     // Apply Reciprocal Rank Fusion to combine all ranked lists
-    // Give 2x weight to original query results (first 2 lists: FTS + vector)
-    const weights = rankedLists.map((_, i) => i < 2 ? 2.0 : 1.0);
+    // Give 2x weight to original query results (FTS + vector if available).
+    const weights = rankedLists.map((_, i) => {
+      if (hasVectors) return i < 2 ? 2.0 : 1.0;
+      return i === 0 ? 2.0 : 1.0;
+    });
     const fused = reciprocalRankFusion(rankedLists, weights);
     // Hard cap reranking for latency/cost. We rerank per-document (best chunk only).
     const RERANK_DOC_LIMIT = 40;
@@ -2193,6 +2317,30 @@ async function querySearch(query: string, opts: OutputOptions, embedModel: strin
       return;
     }
 
+    // Fetch full bodies for rerank candidates only.
+    // This avoids pulling large `content.doc` blobs for every retrieval list entry.
+    const candidateHashes = Array.from(new Set(
+      candidates
+        .map(c => hashMap.get(c.file))
+        .filter((h): h is string => typeof h === 'string' && h.length > 0)
+    ));
+
+    const bodyByHash = new Map<string, string>();
+    if (candidateHashes.length > 0) {
+      const placeholders = candidateHashes.map(() => '?').join(',');
+      const rows = db.prepare(`SELECT hash, doc FROM content WHERE hash IN (${placeholders})`).all(...candidateHashes) as { hash: string; doc: string }[];
+      for (const row of rows) {
+        bodyByHash.set(row.hash, row.doc);
+      }
+    }
+
+    const candidateMap = new Map<string, { displayPath: string; title: string; body: string }>();
+    for (const cand of candidates) {
+      const hash = hashMap.get(cand.file) || "";
+      const body = hash ? (bodyByHash.get(hash) || "") : "";
+      candidateMap.set(cand.file, { displayPath: cand.displayPath, title: cand.title, body });
+    }
+
     // Rerank multiple chunks per document, then aggregate scores
     // This improves ranking for long documents where keyword-matched chunk isn't always best
     // We only rerank ONE chunk per document (best chunk by a simple keyword heuristic),
@@ -2202,10 +2350,15 @@ async function querySearch(query: string, opts: OutputOptions, embedModel: strin
 
     const queryTerms = query.toLowerCase().split(/\s+/).filter(t => t.length > 2);
     for (const cand of candidates) {
-      const chunks = chunkDocument(cand.body);
+      const candidate = candidateMap.get(cand.file);
+      const body = candidate?.body || "";
+      if (!body.trim()) continue;
+
+      const chunks = chunkDocument(body);
       if (chunks.length === 0) continue;
 
-      // Choose best chunk by keyword matches; fall back to first chunk.
+      // Choose best chunk by keyword matches; fall back to the best vector-match chunk
+      // (or first chunk) when there are no keyword hits.
       let bestIdx = 0;
       let bestScore = -1;
       for (let i = 0; i < chunks.length; i++) {
@@ -2214,6 +2367,26 @@ async function querySearch(query: string, opts: OutputOptions, embedModel: strin
         if (score > bestScore) {
           bestScore = score;
           bestIdx = i;
+        }
+      }
+
+      // If there are no keyword hits, prefer the chunk indicated by vector search.
+      if (bestScore <= 0) {
+        const hint = vecHintMap.get(cand.file);
+        if (hint) {
+          let closestIdx = 0;
+          let closestDist = Number.POSITIVE_INFINITY;
+          for (let i = 0; i < chunks.length; i++) {
+            const start = chunks[i]!.pos;
+            const end = start + chunks[i]!.text.length;
+            const dist = hint.pos < start ? (start - hint.pos) : (hint.pos > end ? (hint.pos - end) : 0);
+            if (dist < closestDist) {
+              closestDist = dist;
+              closestIdx = i;
+              if (dist === 0) break;
+            }
+          }
+          bestIdx = closestIdx;
         }
       }
 
@@ -2238,7 +2411,6 @@ async function querySearch(query: string, opts: OutputOptions, embedModel: strin
 
     // Blend RRF position score with aggregated reranker score using position-aware weights
     // Top retrieval results get more protection from reranker disagreement
-    const candidateMap = new Map(candidates.map(cand => [cand.file, { displayPath: cand.displayPath, title: cand.title, body: cand.body }]));
     const rrfRankMap = new Map(candidates.map((cand, i) => [cand.file, i + 1])); // 1-indexed rank
 
     const finalResults = Array.from(aggregatedScores.entries()).map(([file, { score: rerankScore, bestChunkIdx }]) => {
@@ -2414,9 +2586,9 @@ function showHelp(): void {
   console.log("  --json/--csv/--md/--xml/--files - Output format (same as search)");
   console.log("");
   console.log("Models (auto-downloaded from HuggingFace):");
-  console.log("  Embedding: embeddinggemma-300M-Q8_0");
-  console.log("  Reranking: qwen3-reranker-0.6b-q8_0");
-  console.log("  Generation: Qwen3-0.6B-Q8_0");
+  console.log("  Embedding: Xenova/bge-base-en-v1.5 (quantized)");
+  console.log("  Reranking: Xenova/ms-marco-MiniLM-L-6-v2");
+  console.log("  Expansion: dictionary-based (no LLM)");
   console.log("");
   console.log(`Index: ${getDbPath()}`);
 }

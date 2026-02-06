@@ -1,9 +1,9 @@
 /**
  * store.test.ts - Comprehensive unit tests for the QMD store module
  *
- * Run with: bun test store.test.ts
+ * Run with: bun test src/store.test.ts
  *
- * LLM operations use LlamaCpp with local GGUF models (node-llama-cpp).
+ * LLM operations are stubbed to keep tests offline-friendly.
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach, mock, spyOn } from "bun:test";
@@ -12,7 +12,8 @@ import { unlink, mkdtemp, rmdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import YAML from "yaml";
-import { disposeDefaultLlamaCpp } from "./llm.js";
+import { disposeDefaultLlamaCpp, setDefaultLlamaCpp } from "./llm-fast.js";
+import { STUB_LLM } from "./test-llm-stub.js";
 import {
   createStore,
   getDefaultDbPath,
@@ -41,13 +42,6 @@ import {
   type RankedResult,
 } from "./store.js";
 import type { CollectionConfig } from "./collections.js";
-
-// =============================================================================
-// LlamaCpp Setup
-// =============================================================================
-
-// Note: LlamaCpp uses node-llama-cpp for local GGUF model inference.
-// No HTTP mocking needed - tests use real LlamaCpp calls for integration tests.
 
 // =============================================================================
 // Test Utilities
@@ -217,11 +211,13 @@ async function addGlobalContext(contextText: string): Promise<void> {
 // =============================================================================
 
 beforeAll(async () => {
+  // Avoid model downloads in unit tests.
+  setDefaultLlamaCpp(STUB_LLM as any);
   testDir = await mkdtemp(join(tmpdir(), "qmd-test-"));
 });
 
 afterAll(async () => {
-  // Ensure native resources are released to avoid ggml-metal asserts on process exit.
+  // Release any cached model resources.
   await disposeDefaultLlamaCpp();
 
   try {
@@ -506,19 +502,20 @@ describe("Document Helpers", () => {
 // =============================================================================
 
 describe("Embedding Formatting", () => {
-  test("formatQueryForEmbedding adds search task prefix", () => {
+  test("formatQueryForEmbedding adds BGE-style query prefix", () => {
     const formatted = formatQueryForEmbedding("how to deploy");
-    expect(formatted).toBe("task: search result | query: how to deploy");
+    expect(formatted).toContain("Represent this sentence for searching relevant passages:");
+    expect(formatted).toContain("how to deploy");
   });
 
-  test("formatDocForEmbedding adds title and text prefix", () => {
+  test("formatDocForEmbedding returns raw text", () => {
     const formatted = formatDocForEmbedding("Some content", "My Title");
-    expect(formatted).toBe("title: My Title | text: Some content");
+    expect(formatted).toBe("Some content");
   });
 
-  test("formatDocForEmbedding handles missing title", () => {
+  test("formatDocForEmbedding ignores missing title", () => {
     const formatted = formatDocForEmbedding("Some content");
-    expect(formatted).toBe("title: none | text: Some content");
+    expect(formatted).toBe("Some content");
   });
 });
 

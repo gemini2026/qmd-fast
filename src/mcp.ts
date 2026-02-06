@@ -84,6 +84,12 @@ function addLineNumbers(text: string, startLine: number = 1): string {
   return lines.map((line, i) => `${startLine + i}: ${line}`).join('\n');
 }
 
+function renderSnippet(text: string, query: string, wantLineNumbers: boolean, chunkPos?: number): string {
+  if (!wantLineNumbers) return text;
+  const extracted = extractSnippet(text, query, 300, chunkPos);
+  return addLineNumbers(extracted.snippet, extracted.line);
+}
+
 // =============================================================================
 // MCP Server
 // =============================================================================
@@ -193,6 +199,7 @@ Best for: Finding documents with specific keywords or phrases.
 - Fast, no LLM required
 - Good for exact matches
 - Use \`collection\` parameter to filter to a specific collection
+- Set \`lineNumbers: true\` to include exact line numbers in snippets (slower)
 
 ### 2. vsearch (Semantic search)
 Best for: Finding conceptually related content even without exact keyword matches.
@@ -200,6 +207,7 @@ Best for: Finding conceptually related content even without exact keyword matche
 - Understands meaning and context
 - Good for "how do I..." or conceptual queries
 - Use \`collection\` parameter to filter to a specific collection
+- Set \`lineNumbers: true\` to include exact line numbers in snippets (slower)
 
 ### 3. query (Hybrid search - highest quality)
 Best for: Important searches where you want the best results.
@@ -208,6 +216,7 @@ Best for: Important searches where you want the best results.
 - Re-ranks results with LLM
 - Slower but most accurate
 - Use \`collection\` parameter to filter to a specific collection
+- Set \`lineNumbers: true\` to include exact line numbers in snippets (slower)
 
 ### 4. get (Retrieve document)
 Best for: Getting the full content of a single document you found.
@@ -265,23 +274,30 @@ You can also access documents directly via the \`qmd://\` URI scheme:
         limit: z.number().optional().default(10).describe("Maximum number of results (default: 10)"),
         minScore: z.number().optional().default(0).describe("Minimum relevance score 0-1 (default: 0)"),
         collection: z.string().optional().describe("Filter to a specific collection by name"),
+        lineNumbers: z.boolean().optional().default(false).describe("Add line numbers to snippets (loads full bodies; slower)")
       },
     },
-    async ({ query, limit, minScore, collection }) => {
+    async ({ query, limit, minScore, collection, lineNumbers }) => {
+      const wantLineNumbers = !!lineNumbers;
       // Note: Collection filtering is now done post-search since collections are managed in YAML
-      const results = store.searchFTS(query, limit || 10)
+      const results = store.searchFTS(query, limit || 10, undefined, {
+        includeBody: wantLineNumbers,
+        includeSnippet: !wantLineNumbers,
+        includeContext: false,
+      })
         .filter(r => !collection || r.collectionName === collection);
       const filtered: SearchResultItem[] = results
-        .filter(r => r.score >= (minScore || 0))
+        .filter(r => r.score >= (minScore ?? 0))
         .map(r => {
-          const { line, snippet } = extractSnippet(r.body || "", query, 300, r.chunkPos);
+          const snippetSource = wantLineNumbers ? (r.body || "") : (r.snippet || "");
+          const snippet = renderSnippet(snippetSource, query, wantLineNumbers, r.chunkPos);
           return {
             docid: `#${r.docid}`,
             file: r.displayPath,
             title: r.title,
             score: Math.round(r.score * 100) / 100,
             context: store.getContextForFile(r.filepath),
-            snippet: addLineNumbers(snippet, line),  // Default to line numbers
+            snippet,
           };
         });
 
@@ -306,9 +322,11 @@ You can also access documents directly via the \`qmd://\` URI scheme:
         limit: z.number().optional().default(10).describe("Maximum number of results (default: 10)"),
         minScore: z.number().optional().default(0.3).describe("Minimum relevance score 0-1 (default: 0.3)"),
         collection: z.string().optional().describe("Filter to a specific collection by name"),
+        lineNumbers: z.boolean().optional().default(false).describe("Add line numbers to snippets (loads full bodies; slower)")
       },
     },
-    async ({ query, limit, minScore, collection }) => {
+    async ({ query, limit, minScore, collection, lineNumbers }) => {
+      const wantLineNumbers = !!lineNumbers;
       const tableExists = store.db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
       if (!tableExists) {
         return {
@@ -321,14 +339,27 @@ You can also access documents directly via the \`qmd://\` URI scheme:
       const queries = await store.expandQuery(query, DEFAULT_QUERY_MODEL);
 
       // Collect results (filter by collection after search)
-      const allResults = new Map<string, { file: string; displayPath: string; title: string; body: string; score: number; docid: string }>();
+      const allResults = new Map<string, { file: string; displayPath: string; title: string; body?: string; snippet?: string; chunkPos?: number; score: number; docid: string }>();
       for (const q of queries) {
-        const vecResults = await store.searchVec(q, DEFAULT_EMBED_MODEL, limit || 10)
+        const vecResults = await store.searchVec(q, DEFAULT_EMBED_MODEL, limit || 10, undefined, {
+          includeBody: wantLineNumbers,
+          includeSnippet: !wantLineNumbers,
+          includeContext: false,
+        })
           .then(results => results.filter(r => !collection || r.collectionName === collection));
         for (const r of vecResults) {
           const existing = allResults.get(r.filepath);
           if (!existing || r.score > existing.score) {
-            allResults.set(r.filepath, { file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score, docid: r.docid });
+            allResults.set(r.filepath, {
+              file: r.filepath,
+              displayPath: r.displayPath,
+              title: r.title,
+              body: r.body,
+              snippet: r.snippet,
+              chunkPos: r.chunkPos,
+              score: r.score,
+              docid: r.docid,
+            });
           }
         }
       }
@@ -336,16 +367,17 @@ You can also access documents directly via the \`qmd://\` URI scheme:
       const filtered: SearchResultItem[] = Array.from(allResults.values())
         .sort((a, b) => b.score - a.score)
         .slice(0, limit || 10)
-        .filter(r => r.score >= (minScore || 0.3))
+        .filter(r => r.score >= (minScore ?? 0.3))
         .map(r => {
-          const { line, snippet } = extractSnippet(r.body || "", query, 300);
+          const snippetSource = wantLineNumbers ? (r.body || "") : (r.snippet || "");
+          const snippet = renderSnippet(snippetSource, query, wantLineNumbers, r.chunkPos);
           return {
             docid: `#${r.docid}`,
             file: r.displayPath,
             title: r.title,
             score: Math.round(r.score * 100) / 100,
             context: store.getContextForFile(r.file),
-            snippet: addLineNumbers(snippet, line),  // Default to line numbers
+            snippet,
           };
         });
 
@@ -370,9 +402,11 @@ You can also access documents directly via the \`qmd://\` URI scheme:
         limit: z.number().optional().default(10).describe("Maximum number of results (default: 10)"),
         minScore: z.number().optional().default(0).describe("Minimum relevance score 0-1 (default: 0)"),
         collection: z.string().optional().describe("Filter to a specific collection by name"),
+        lineNumbers: z.boolean().optional().default(false).describe("Add line numbers to snippets (loads full bodies; slower)")
       },
     },
-    async ({ query, limit, minScore, collection }) => {
+    async ({ query, limit, minScore, collection, lineNumbers }) => {
+      const wantLineNumbers = !!lineNumbers;
       // Expand query
       const queries = await store.expandQuery(query, DEFAULT_QUERY_MODEL);
 
@@ -382,18 +416,29 @@ You can also access documents directly via the \`qmd://\` URI scheme:
       const hasVectors = !!store.db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
 
       for (const q of queries) {
-        const ftsResults = store.searchFTS(q, 20)
+        const ftsResults = store.searchFTS(q, 20, undefined, {
+          includeBody: wantLineNumbers,
+          includeSnippet: !wantLineNumbers,
+          includeContext: false,
+          snippetMaxTokens: 96,
+        })
           .filter(r => !collection || r.collectionName === collection);
         if (ftsResults.length > 0) {
           for (const r of ftsResults) docidMap.set(r.filepath, r.docid);
-          rankedLists.push(ftsResults.map(r => ({ file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score })));
+          rankedLists.push(ftsResults.map(r => ({ file: r.filepath, displayPath: r.displayPath, title: r.title, body: wantLineNumbers ? (r.body || "") : (r.snippet || ""), score: r.score })));
         }
         if (hasVectors) {
-          const vecResults = await store.searchVec(q, DEFAULT_EMBED_MODEL, 20)
+          const vecResults = await store.searchVec(q, DEFAULT_EMBED_MODEL, 20, undefined, {
+            includeBody: wantLineNumbers,
+            includeSnippet: !wantLineNumbers,
+            includeContext: false,
+            snippetMaxChars: 1200,
+            snippetCharsBefore: 300,
+          })
             .then(results => results.filter(r => !collection || r.collectionName === collection));
           if (vecResults.length > 0) {
             for (const r of vecResults) docidMap.set(r.filepath, r.docid);
-            rankedLists.push(vecResults.map(r => ({ file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score })));
+            rankedLists.push(vecResults.map(r => ({ file: r.filepath, displayPath: r.displayPath, title: r.title, body: wantLineNumbers ? (r.body || "") : (r.snippet || ""), score: r.score })));
           }
         }
       }
@@ -423,16 +468,17 @@ You can also access documents directly via the \`qmd://\` URI scheme:
         const rrfScore = 1 / rrfRank;
         const blendedScore = rrfWeight * rrfScore + (1 - rrfWeight) * r.score;
         const candidate = candidateMap.get(r.file);
-        const { line, snippet } = extractSnippet(candidate?.body || "", query, 300);
+        const candidateText = candidate?.body || "";
+        const snippet = renderSnippet(candidateText, query, wantLineNumbers);
         return {
           docid: `#${docidMap.get(r.file) || ""}`,
           file: candidate?.displayPath || "",
           title: candidate?.title || "",
           score: Math.round(blendedScore * 100) / 100,
           context: store.getContextForFile(r.file),
-          snippet: addLineNumbers(snippet, line),  // Default to line numbers
+          snippet,
         };
-      }).filter(r => r.score >= (minScore || 0)).slice(0, limit || 10);
+      }).filter(r => r.score >= (minScore ?? 0)).slice(0, limit || 10);
 
       return {
         content: [{ type: "text", text: formatSearchSummary(filtered, query) }],
